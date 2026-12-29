@@ -1,0 +1,6 @@
+{
+  "name": "Navira English School",
+  "description": "Attendance, ID card, timesheet, and daily operations portal for Navira English School teachers, staff, principal, drivers, and owner.",
+  "requestFramePermissions": ["camera", "geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

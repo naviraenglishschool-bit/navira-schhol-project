@@ -1,0 +1,614 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Pillar 4.1: Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---------------------------------------------------------
+    // Global Hardened Primitives
+    // ---------------------------------------------------------
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidEmailDocId(id) {
+      return id is string && id.size() >= 5 && id.size() <= 160 && id.matches('^[a-z0-9._%+\\-]+@[a-z0-9.\\-]+\\.[a-z]{2,}$');
+    }
+
+    function isBootstrappedOwner() {
+      return isVerifiedUser() && request.auth.token.email == 'naviraenglishschool@gmail.com';
+    }
+
+    function userDocExists() {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function myUserDoc() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isActiveMember() {
+      return (isVerifiedUser() || isOwnerProvisionedPasswordUser()) &&
+        userDocExists() &&
+        myUserDoc().status == 'active';
+    }
+
+    function isOwnerProvisionedPasswordUser() {
+      return isSignedIn() &&
+        request.auth.token.firebase.sign_in_provider == 'password' &&
+        userDocExists() &&
+        myUserDoc().status == 'active';
+    }
+
+    function isOwner() {
+      return isBootstrappedOwner() || (
+        (isVerifiedUser() || isOwnerProvisionedPasswordUser()) && userDocExists() &&
+        myUserDoc().status == 'active' &&
+        myUserDoc().role == 'owner'
+      );
+    }
+
+    function isPrincipal() {
+      return (isVerifiedUser() || isOwnerProvisionedPasswordUser()) &&
+        userDocExists() &&
+        myUserDoc().status == 'active' &&
+        myUserDoc().role == 'principal';
+    }
+
+    function isOwnerOrPrincipal() {
+      return isOwner() || isPrincipal();
+    }
+
+    function hasValidInviteForRole(targetRole) {
+      return isVerifiedUser() &&
+        request.auth.token.email is string &&
+        exists(/databases/$(database)/documents/invites/$(request.auth.token.email.lower())) &&
+        get(/databases/$(database)/documents/invites/$(request.auth.token.email.lower())).data.role == targetRole;
+    }
+
+    function isValidRole(role) {
+      return role in ['owner', 'principal', 'teacher', 'staff', 'driver'];
+    }
+
+    function isValidStatus(status) {
+      return status in ['active', 'pending', 'suspended'];
+    }
+
+    // ---------------------------------------------------------
+    // Validation Blueprints (Pillar 2: Anti-Update-Gap)
+    // ---------------------------------------------------------
+    function isValidSchoolSettings(data) {
+      return data.keys().hasAll([
+          'schoolName', 'campusLocation', 'motto', 'shiftStartTime',
+          'shiftEndTime', 'graceMinutes', 'academicYear', 'updatedBy', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'schoolName', 'campusLocation', 'motto', 'shiftStartTime',
+          'shiftEndTime', 'graceMinutes', 'academicYear', 'removedDefaultEmpNos', 'whatsappGroupUrl', 'weeklyOffDays', 'updatedBy', 'updatedAt'
+        ]) &&
+        data.schoolName is string && data.schoolName.size() >= 2 && data.schoolName.size() <= 100 &&
+        data.campusLocation is string && data.campusLocation.size() >= 2 && data.campusLocation.size() <= 120 &&
+        data.motto is string && data.motto.size() >= 2 && data.motto.size() <= 80 &&
+        data.shiftStartTime is string && data.shiftStartTime.size() == 5 && data.shiftStartTime.matches('^([01]\\d|2[0-3]):[0-5]\\d$') &&
+        data.shiftEndTime is string && data.shiftEndTime.size() == 5 && data.shiftEndTime.matches('^([01]\\d|2[0-3]):[0-5]\\d$') &&
+        data.graceMinutes is int && data.graceMinutes >= 0 && data.graceMinutes <= 120 &&
+        data.academicYear is string && data.academicYear.size() >= 4 && data.academicYear.size() <= 20 &&
+        (!('removedDefaultEmpNos' in data) || (data.removedDefaultEmpNos is string && data.removedDefaultEmpNos.size() <= 1000 && data.removedDefaultEmpNos.matches('^[A-Z0-9,\\-]*$'))) &&
+        (!('whatsappGroupUrl' in data) || (data.whatsappGroupUrl is string && data.whatsappGroupUrl.size() <= 200 && (data.whatsappGroupUrl == '' || data.whatsappGroupUrl.matches('^https://chat\\.whatsapp\\.com/[A-Za-z0-9_\\-]+$')))) &&
+        (!('weeklyOffDays' in data) || (data.weeklyOffDays is string && data.weeklyOffDays.size() <= 20 && data.weeklyOffDays.matches('^([0-6](,[0-6])*)?$'))) &&
+        data.updatedBy is string && isValidId(data.updatedBy) &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidRosterMember(data) {
+      return data.keys().hasAll([
+          'empNo', 'fullName', 'role', 'department', 'rfidCard',
+          'linkedEmail', 'status', 'updatedBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'empNo', 'portalLoginId', 'authUid', 'fullName', 'role', 'department',
+          'designation', 'subjectOrRoute', 'busNumber', 'phone', 'rfidCard',
+          'linkedEmail', 'fixedEntryTime', 'fixedExitTime', 'status', 'updatedBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.empNo is string && data.empNo.size() >= 2 && data.empNo.size() <= 24 && data.empNo.matches('^[A-Z0-9\\-]+$') &&
+        (!('portalLoginId' in data) || (data.portalLoginId is string && data.portalLoginId.size() <= 32)) &&
+        (!('authUid' in data) || (data.authUid is string && data.authUid.size() <= 128)) &&
+        data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 80 &&
+        isValidRole(data.role) &&
+        data.department is string && data.department.size() >= 2 && data.department.size() <= 60 &&
+        (!('designation' in data) || (data.designation is string && data.designation.size() <= 60)) &&
+        (!('subjectOrRoute' in data) || (data.subjectOrRoute is string && data.subjectOrRoute.size() <= 100)) &&
+        (!('busNumber' in data) || (data.busNumber is string && data.busNumber.size() <= 40)) &&
+        (!('phone' in data) || (data.phone is string && data.phone.size() <= 24)) &&
+        data.rfidCard is string && data.rfidCard.size() <= 24 &&
+        data.linkedEmail is string && data.linkedEmail.size() <= 160 &&
+        (!('fixedEntryTime' in data) || (data.fixedEntryTime is string && data.fixedEntryTime.size() <= 5 && (data.fixedEntryTime == '' || data.fixedEntryTime.matches('^([01]\\d|2[0-3]):[0-5]\\d$')))) &&
+        (!('fixedExitTime' in data) || (data.fixedExitTime is string && data.fixedExitTime.size() <= 5 && (data.fixedExitTime == '' || data.fixedExitTime.matches('^([01]\\d|2[0-3]):[0-5]\\d$')))) &&
+        data.status in ['active', 'inactive'] &&
+        data.updatedBy is string && isValidId(data.updatedBy) &&
+        data.createdAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidUserProfile(data) {
+      return data.keys().hasAll([
+          'uid', 'empId', 'fullName', 'role', 'department', 'designation',
+          'subjectOrRoute', 'busNumber', 'bloodGroup', 'status', 'photoUrl', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid', 'empId', 'portalLoginId', 'rfidCard', 'fullName', 'role', 'department', 'designation',
+          'subjectOrRoute', 'busNumber', 'bloodGroup', 'fixedEntryTime', 'fixedExitTime', 'status', 'photoUrl', 'createdAt', 'updatedAt'
+        ]) &&
+        data.uid is string && isValidId(data.uid) &&
+        data.empId is string && data.empId.size() >= 2 && data.empId.size() <= 24 && data.empId.matches('^[A-Z0-9\\-]+$') &&
+        (!('portalLoginId' in data) || (data.portalLoginId is string && data.portalLoginId.size() <= 32)) &&
+        (!('rfidCard' in data) || (data.rfidCard is string && data.rfidCard.size() <= 24)) &&
+        data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 80 &&
+        isValidRole(data.role) &&
+        data.department is string && data.department.size() >= 2 && data.department.size() <= 60 &&
+        data.designation is string && data.designation.size() >= 2 && data.designation.size() <= 60 &&
+        data.subjectOrRoute is string && data.subjectOrRoute.size() <= 100 &&
+        data.busNumber is string && data.busNumber.size() <= 40 &&
+        data.bloodGroup is string && data.bloodGroup.size() <= 10 &&
+        (!('fixedEntryTime' in data) || (data.fixedEntryTime is string && data.fixedEntryTime.size() <= 5 && (data.fixedEntryTime == '' || data.fixedEntryTime.matches('^([01]\\d|2[0-3]):[0-5]\\d$')))) &&
+        (!('fixedExitTime' in data) || (data.fixedExitTime is string && data.fixedExitTime.size() <= 5 && (data.fixedExitTime == '' || data.fixedExitTime.matches('^([01]\\d|2[0-3]):[0-5]\\d$')))) &&
+        isValidStatus(data.status) &&
+        data.photoUrl is string && data.photoUrl.size() <= 500 &&
+        data.createdAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidPrivateContact(data) {
+      return data.keys().hasAll(['uid', 'email', 'phone', 'address', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'phone', 'address', 'updatedAt']) &&
+        data.uid is string && isValidId(data.uid) &&
+        data.email is string && data.email.size() >= 5 && data.email.size() <= 160 &&
+        data.phone is string && data.phone.size() <= 24 &&
+        data.address is string && data.address.size() <= 200 &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidInvite(data) {
+      return data.keys().hasAll([
+          'email', 'empId', 'fullName', 'role', 'department', 'designation',
+          'subjectOrRoute', 'busNumber', 'invitedBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'email', 'empId', 'rfidCard', 'fullName', 'role', 'department', 'designation',
+          'subjectOrRoute', 'busNumber', 'invitedBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.email is string && data.email.size() >= 5 && data.email.size() <= 160 &&
+        data.empId is string && data.empId.size() >= 2 && data.empId.size() <= 24 && data.empId.matches('^[A-Z0-9\\-]+$') &&
+        (!('rfidCard' in data) || (data.rfidCard is string && data.rfidCard.size() <= 24)) &&
+        data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 80 &&
+        isValidRole(data.role) &&
+        data.department is string && data.department.size() >= 2 && data.department.size() <= 60 &&
+        data.designation is string && data.designation.size() >= 2 && data.designation.size() <= 60 &&
+        data.subjectOrRoute is string && data.subjectOrRoute.size() <= 100 &&
+        data.busNumber is string && data.busNumber.size() <= 40 &&
+        data.invitedBy is string && isValidId(data.invitedBy) &&
+        data.createdAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidAttendanceRecord(data) {
+      return data.keys().hasAll([
+          'uid', 'empId', 'staffName', 'role', 'department', 'date', 'monthKey',
+          'inTime', 'outTime', 'durationMinutes', 'lateByMinutes', 'earlyExitMinutes',
+          'status', 'punchMethod', 'selfieVerified', 'locationText', 'notes',
+          'markedBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid', 'empId', 'staffName', 'role', 'department', 'date', 'monthKey',
+          'inTime', 'outTime', 'durationMinutes', 'lateByMinutes', 'earlyExitMinutes',
+          'status', 'punchMethod', 'selfieVerified', 'locationText', 'notes',
+          'markedBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.uid is string && isValidId(data.uid) &&
+        data.empId is string && data.empId.size() >= 2 && data.empId.size() <= 24 && data.empId.matches('^[A-Z0-9\\-]+$') &&
+        data.staffName is string && data.staffName.size() >= 2 && data.staffName.size() <= 80 &&
+        isValidRole(data.role) &&
+        data.department is string && data.department.size() >= 2 && data.department.size() <= 60 &&
+        data.date is string && data.date.size() == 10 && data.date.matches('^\\d{4}-\\d{2}-\\d{2}$') &&
+        data.monthKey is string && data.monthKey.size() == 7 && data.monthKey.matches('^\\d{4}-\\d{2}$') &&
+        data.inTime is string && data.inTime.size() <= 16 &&
+        data.outTime is string && data.outTime.size() <= 16 &&
+        data.durationMinutes is int && data.durationMinutes >= 0 && data.durationMinutes <= 1440 &&
+        data.lateByMinutes is int && data.lateByMinutes >= 0 && data.lateByMinutes <= 1440 &&
+        data.earlyExitMinutes is int && data.earlyExitMinutes >= 0 && data.earlyExitMinutes <= 1440 &&
+        data.status in ['present', 'late', 'half_day', 'absent', 'leave'] &&
+        data.punchMethod in ['selfie', 'manual', 'rfid'] &&
+        data.selfieVerified is bool &&
+        data.locationText is string && data.locationText.size() <= 140 &&
+        data.notes is string && data.notes.size() <= 240 &&
+        data.markedBy is string && isValidId(data.markedBy) &&
+        data.createdAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidLeaveRequest(data) {
+      return data.keys().hasAll([
+          'uid', 'empId', 'staffName', 'role', 'leaveType', 'startDate',
+          'endDate', 'reason', 'status', 'reviewedBy', 'reviewNote', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid', 'empId', 'staffName', 'role', 'leaveType', 'startDate',
+          'endDate', 'reason', 'status', 'reviewedBy', 'reviewNote', 'createdAt', 'updatedAt'
+        ]) &&
+        data.uid is string && isValidId(data.uid) &&
+        data.empId is string && data.empId.size() >= 2 && data.empId.size() <= 24 && data.empId.matches('^[A-Z0-9\\-]+$') &&
+        data.staffName is string && data.staffName.size() >= 2 && data.staffName.size() <= 80 &&
+        isValidRole(data.role) &&
+        data.leaveType in ['casual', 'sick', 'earned', 'duty'] &&
+        data.startDate is string && data.startDate.size() == 10 && data.startDate.matches('^\\d{4}-\\d{2}-\\d{2}$') &&
+        data.endDate is string && data.endDate.size() == 10 && data.endDate.matches('^\\d{4}-\\d{2}-\\d{2}$') &&
+        data.reason is string && data.reason.size() >= 3 && data.reason.size() <= 300 &&
+        data.status in ['pending', 'approved', 'rejected'] &&
+        data.reviewedBy is string && data.reviewedBy.size() <= 128 &&
+        data.reviewNote is string && data.reviewNote.size() <= 200 &&
+        data.createdAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidWorkLog(data) {
+      return data.keys().hasAll([
+          'uid', 'empId', 'staffName', 'role', 'date', 'logType',
+          'title', 'metricPrimary', 'details', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid', 'empId', 'staffName', 'role', 'date', 'logType',
+          'title', 'metricPrimary', 'details', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        data.uid is string && isValidId(data.uid) &&
+        data.empId is string && data.empId.size() >= 2 && data.empId.size() <= 24 && data.empId.matches('^[A-Z0-9\\-]+$') &&
+        data.staffName is string && data.staffName.size() >= 2 && data.staffName.size() <= 80 &&
+        isValidRole(data.role) &&
+        data.date is string && data.date.size() == 10 && data.date.matches('^\\d{4}-\\d{2}-\\d{2}$') &&
+        data.logType in ['class_period', 'bus_trip', 'campus_duty'] &&
+        data.title is string && data.title.size() >= 2 && data.title.size() <= 100 &&
+        data.metricPrimary is string && data.metricPrimary.size() <= 80 &&
+        data.details is string && data.details.size() <= 350 &&
+        data.status in ['completed', 'in_progress', 'issue_reported'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidNotice(data) {
+      return data.keys().hasAll([
+          'title', 'body', 'audience', 'priority', 'postedByUid',
+          'postedByName', 'postedByRole', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'title', 'body', 'audience', 'priority', 'postedByUid',
+          'postedByName', 'postedByRole', 'createdAt', 'updatedAt'
+        ]) &&
+        data.title is string && data.title.size() >= 2 && data.title.size() <= 120 &&
+        data.body is string && data.body.size() >= 4 && data.body.size() <= 800 &&
+        data.audience in ['all', 'teacher', 'staff', 'driver', 'principal'] &&
+        data.priority in ['normal', 'urgent'] &&
+        data.postedByUid is string && isValidId(data.postedByUid) &&
+        data.postedByName is string && data.postedByName.size() >= 2 && data.postedByName.size() <= 80 &&
+        data.postedByRole in ['owner', 'principal'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidSchoolHoliday(data) {
+      return data.keys().hasAll([
+          'date', 'name', 'category', 'description', 'createdBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'date', 'name', 'category', 'description', 'createdBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.date is string && data.date.size() == 10 && data.date.matches('^\\d{4}-\\d{2}-\\d{2}$') &&
+        data.name is string && data.name.size() >= 2 && data.name.size() <= 80 &&
+        data.category in ['national', 'festival', 'school', 'weather'] &&
+        data.description is string && data.description.size() <= 200 &&
+        data.createdBy is string && isValidId(data.createdBy) &&
+        data.createdAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    // ---------------------------------------------------------
+    // Collection Rules
+    // ---------------------------------------------------------
+    match /schoolSettings/{settingId} {
+      allow get: if (isVerifiedUser() || isOwnerProvisionedPasswordUser()) && isValidId(settingId);
+      allow list: if false;
+      allow create: if isOwner() && isValidId(settingId) && isValidSchoolSettings(incoming()) &&
+        incoming().updatedBy == request.auth.uid;
+      allow update: if isOwner() && isValidId(settingId) && isValidSchoolSettings(incoming()) &&
+        incoming().updatedBy == request.auth.uid &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'schoolName', 'campusLocation', 'motto', 'shiftStartTime',
+          'shiftEndTime', 'graceMinutes', 'academicYear', 'removedDefaultEmpNos', 'whatsappGroupUrl', 'weeklyOffDays', 'updatedBy', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    match /roster/{rosterId} {
+      allow get: if isActiveMember() && isValidId(rosterId);
+      allow list: if isActiveMember();
+      allow create: if isOwnerOrPrincipal() && isValidId(rosterId) && isValidRosterMember(incoming()) &&
+        incoming().updatedBy == request.auth.uid &&
+        incoming().createdAt == request.time && (
+          isOwner() || (isPrincipal() && incoming().role in ['teacher', 'staff', 'driver'])
+        );
+      allow update: if isOwnerOrPrincipal() && isValidId(rosterId) && isValidRosterMember(incoming()) &&
+        incoming().updatedBy == request.auth.uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'empNo', 'portalLoginId', 'authUid', 'fullName', 'role', 'department',
+          'designation', 'subjectOrRoute', 'busNumber', 'phone', 'rfidCard',
+          'linkedEmail', 'fixedEntryTime', 'fixedExitTime', 'status', 'updatedBy', 'updatedAt'
+        ]) && (
+          isOwner() || (isPrincipal() && existing().role in ['teacher', 'staff', 'driver'] && incoming().role in ['teacher', 'staff', 'driver'])
+        );
+      allow delete: if isOwner() && isValidId(rosterId);
+    }
+
+    match /users/{userId} {
+      allow get: if (isVerifiedUser() || isOwnerProvisionedPasswordUser()) && isValidId(userId) && (
+        request.auth.uid == userId || isOwnerOrPrincipal()
+      );
+      allow list: if isOwnerOrPrincipal() || (
+        (isVerifiedUser() || isOwnerProvisionedPasswordUser()) && resource.data.uid == request.auth.uid
+      );
+      allow create: if (isVerifiedUser() || isOwner()) && isValidId(userId) && isValidUserProfile(incoming()) &&
+        incoming().uid == userId &&
+        incoming().createdAt == request.time && (
+          (isBootstrappedOwner() && request.auth.uid == userId && incoming().role == 'owner' && incoming().status == 'active') ||
+          (request.auth.uid == userId && incoming().status == 'active' && hasValidInviteForRole(incoming().role)) ||
+          (request.auth.uid == userId && incoming().status == 'pending' && incoming().role in ['teacher', 'staff', 'driver', 'principal']) ||
+          isOwner()
+        );
+      allow update: if (isVerifiedUser() || isOwnerProvisionedPasswordUser()) && isValidId(userId) && isValidUserProfile(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt && (
+          (isOwner() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'empId', 'portalLoginId', 'rfidCard', 'fullName', 'role', 'department', 'designation',
+            'subjectOrRoute', 'busNumber', 'bloodGroup', 'fixedEntryTime', 'fixedExitTime', 'status', 'photoUrl', 'updatedAt'
+          ])) ||
+          (isPrincipal() &&
+            existing().role in ['teacher', 'staff', 'driver'] &&
+            incoming().role in ['teacher', 'staff', 'driver'] &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'empId', 'portalLoginId', 'rfidCard', 'fullName', 'role', 'department', 'designation',
+              'subjectOrRoute', 'busNumber', 'bloodGroup', 'fixedEntryTime', 'fixedExitTime', 'status', 'photoUrl', 'updatedAt'
+            ])) ||
+          (request.auth.uid == userId &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'fullName', 'bloodGroup', 'photoUrl', 'updatedAt'
+            ]))
+        );
+      allow delete: if isOwner() && isValidId(userId) && userId != request.auth.uid;
+
+      match /private/{docId} {
+        allow get: if (isVerifiedUser() || isOwnerProvisionedPasswordUser()) && isValidId(userId) && isValidId(docId) && (
+          request.auth.uid == userId || isOwner()
+        );
+        allow list: if false;
+        allow create: if (isVerifiedUser() || isOwner()) && isValidId(userId) && isValidId(docId) &&
+          docId == 'contact' &&
+          (request.auth.uid == userId || isOwner()) &&
+          isValidPrivateContact(incoming()) &&
+          incoming().uid == userId;
+        allow update: if (isVerifiedUser() || isOwnerProvisionedPasswordUser()) && isValidId(userId) && isValidId(docId) &&
+          docId == 'contact' &&
+          (request.auth.uid == userId || isOwner()) &&
+          isValidPrivateContact(incoming()) &&
+          incoming().uid == existing().uid &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['email', 'phone', 'address', 'updatedAt']);
+        allow delete: if isOwner() && isValidId(userId) && isValidId(docId);
+      }
+    }
+
+    match /invites/{inviteId} {
+      allow get: if isVerifiedUser() && isValidEmailDocId(inviteId) && (
+        isOwnerOrPrincipal() ||
+        (request.auth.token.email is string && inviteId == request.auth.token.email.lower())
+      );
+      allow list: if isOwnerOrPrincipal();
+      allow create: if isValidEmailDocId(inviteId) && isValidInvite(incoming()) &&
+        incoming().email == inviteId &&
+        incoming().invitedBy == request.auth.uid &&
+        incoming().createdAt == request.time && (
+          isOwner() ||
+          (isPrincipal() && incoming().role in ['teacher', 'staff', 'driver'])
+        );
+      allow update: if isValidEmailDocId(inviteId) && isValidInvite(incoming()) &&
+        incoming().email == existing().email &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'empId', 'rfidCard', 'fullName', 'role', 'department', 'designation',
+          'subjectOrRoute', 'busNumber', 'invitedBy', 'updatedAt'
+        ]) && (
+          isOwner() ||
+          (isPrincipal() && existing().role in ['teacher', 'staff', 'driver'] && incoming().role in ['teacher', 'staff', 'driver'])
+        );
+      allow delete: if isValidEmailDocId(inviteId) && (
+        isOwner() ||
+        (isPrincipal() && existing().role in ['teacher', 'staff', 'driver'])
+      );
+    }
+
+    match /attendance/{recordId} {
+      allow get: if isValidId(recordId) && (
+        isOwnerOrPrincipal() ||
+        (isActiveMember() && (
+          (resource == null && recordId.matches('^' + request.auth.uid + '_\\d{4}-\\d{2}-\\d{2}$')) ||
+          (resource != null && existing().uid == request.auth.uid)
+        ))
+      );
+      allow list: if isOwnerOrPrincipal() || (
+        isActiveMember() && resource.data.uid == request.auth.uid
+      );
+      allow create: if isValidId(recordId) && isValidAttendanceRecord(incoming()) &&
+        incoming().createdAt == request.time && (
+          (isOwnerOrPrincipal() && incoming().markedBy == request.auth.uid) ||
+          (isActiveMember() &&
+            incoming().uid == request.auth.uid &&
+            incoming().markedBy == request.auth.uid &&
+            incoming().punchMethod == 'selfie' &&
+            incoming().outTime == '' &&
+            incoming().durationMinutes == 0 &&
+            incoming().earlyExitMinutes == 0)
+        );
+      allow update: if isValidId(recordId) && isValidAttendanceRecord(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().empId == existing().empId &&
+        incoming().date == existing().date &&
+        incoming().monthKey == existing().monthKey &&
+        incoming().createdAt == existing().createdAt && (
+          (isOwnerOrPrincipal() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'inTime', 'outTime', 'durationMinutes', 'lateByMinutes', 'earlyExitMinutes',
+            'status', 'punchMethod', 'selfieVerified', 'locationText', 'notes', 'markedBy', 'updatedAt'
+          ])) ||
+          (isActiveMember() &&
+            existing().uid == request.auth.uid &&
+            existing().inTime != '' &&
+            existing().outTime == '' &&
+            incoming().outTime != '' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'outTime', 'durationMinutes', 'earlyExitMinutes', 'notes', 'updatedAt'
+            ])) ||
+          (isActiveMember() &&
+            existing().uid == request.auth.uid &&
+            existing().inTime == '' &&
+            existing().outTime == '' &&
+            existing().status == 'absent' &&
+            incoming().inTime != '' &&
+            incoming().outTime == '' &&
+            incoming().durationMinutes == 0 &&
+            incoming().earlyExitMinutes == 0 &&
+            incoming().punchMethod == 'selfie' &&
+            incoming().markedBy == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'inTime', 'lateByMinutes', 'status', 'punchMethod', 'selfieVerified', 'locationText', 'notes', 'markedBy', 'updatedAt'
+            ]))
+        );
+      allow delete: if isOwner() && isValidId(recordId);
+    }
+
+    match /leaveRequests/{leaveId} {
+      allow get: if isValidId(leaveId) && (
+        isOwnerOrPrincipal() ||
+        (isActiveMember() && resource != null && existing().uid == request.auth.uid)
+      );
+      allow list: if isOwnerOrPrincipal() || (
+        isActiveMember() && resource.data.uid == request.auth.uid
+      );
+      allow create: if isActiveMember() && isValidId(leaveId) && isValidLeaveRequest(incoming()) &&
+        incoming().uid == request.auth.uid &&
+        incoming().status == 'pending' &&
+        incoming().reviewedBy == '' &&
+        incoming().reviewNote == '' &&
+        incoming().createdAt == request.time;
+      allow update: if isValidId(leaveId) && isValidLeaveRequest(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().empId == existing().empId &&
+        incoming().createdAt == existing().createdAt && (
+          (isOwner() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'reviewedBy', 'reviewNote', 'updatedAt'
+          ])) ||
+          (isPrincipal() &&
+            existing().status == 'pending' &&
+            incoming().status in ['approved', 'rejected'] &&
+            incoming().reviewedBy == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'reviewedBy', 'reviewNote', 'updatedAt'
+            ])) ||
+          (isActiveMember() &&
+            existing().uid == request.auth.uid &&
+            existing().status == 'pending' &&
+            incoming().status == 'pending' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'leaveType', 'startDate', 'endDate', 'reason', 'updatedAt'
+            ]))
+        );
+      allow delete: if isValidId(leaveId) && (
+        isOwner() ||
+        (isActiveMember() && existing().uid == request.auth.uid && existing().status == 'pending')
+      );
+    }
+
+    match /workLogs/{logId} {
+      allow get: if isValidId(logId) && (
+        isOwnerOrPrincipal() ||
+        (isActiveMember() && resource != null && existing().uid == request.auth.uid)
+      );
+      allow list: if isOwnerOrPrincipal() || (
+        isActiveMember() && resource.data.uid == request.auth.uid
+      );
+      allow create: if isActiveMember() && isValidId(logId) && isValidWorkLog(incoming()) &&
+        incoming().uid == request.auth.uid &&
+        incoming().createdAt == request.time;
+      allow update: if isValidId(logId) && isValidWorkLog(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().empId == existing().empId &&
+        incoming().createdAt == existing().createdAt && (
+          isOwner() ||
+          (isActiveMember() &&
+            existing().uid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'metricPrimary', 'details', 'status', 'updatedAt'
+            ]))
+        );
+      allow delete: if isValidId(logId) && (
+        isOwner() ||
+        (isActiveMember() && existing().uid == request.auth.uid)
+      );
+    }
+
+    match /notices/{noticeId} {
+      allow get: if isActiveMember() && isValidId(noticeId);
+      allow list: if isActiveMember();
+      allow create: if isOwnerOrPrincipal() && isValidId(noticeId) && isValidNotice(incoming()) &&
+        incoming().postedByUid == request.auth.uid &&
+        incoming().createdAt == request.time;
+      allow update: if isOwnerOrPrincipal() && isValidId(noticeId) && isValidNotice(incoming()) &&
+        incoming().postedByUid == existing().postedByUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'body', 'audience', 'priority', 'updatedAt'
+        ]);
+      allow delete: if isOwnerOrPrincipal() && isValidId(noticeId);
+    }
+
+    match /schoolHolidays/{holidayId} {
+      allow get: if isActiveMember() && isValidId(holidayId);
+      allow list: if isActiveMember();
+      allow create: if isOwner() && isValidId(holidayId) && isValidSchoolHoliday(incoming()) &&
+        holidayId == incoming().date &&
+        incoming().createdBy == request.auth.uid &&
+        incoming().createdAt == request.time;
+      allow update: if isOwner() && isValidId(holidayId) && isValidSchoolHoliday(incoming()) &&
+        incoming().date == existing().date &&
+        incoming().createdBy == existing().createdBy &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'category', 'description', 'updatedAt'
+        ]);
+      allow delete: if isOwner() && isValidId(holidayId);
+    }
+  }
+}
